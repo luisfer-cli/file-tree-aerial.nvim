@@ -39,7 +39,7 @@ returning to Neovim, or detecting an external file change.
 
 ```lua
 require("file-tree-aerial").setup({
-  auto_open = true,
+  auto_open = false,
   width = 36,
   position = "left", -- "left" or "right"
   show_git = true,
