@@ -4,9 +4,13 @@ local state = {
   buf = nil,
   win = nil,
   source = nil,
+  source_win = nil,
   symbols = {},
+  rows = {},
+  root = nil,
   git_lines = {},
   opts = {},
+  request_id = 0,
 }
 
 local defaults = {
@@ -43,6 +47,12 @@ local kinds = {
 }
 
 local name_fields = { "name", "declarator", "type", "field_identifier", "property_identifier" }
+
+local lsp_kinds = {
+  [2] = "Module", [5] = "Class", [6] = "Method", [7] = "Property",
+  [8] = "Field", [10] = "Enum", [11] = "Interface", [12] = "Function",
+  [13] = "Variable", [23] = "Struct",
+}
 
 local function symbol_kind(node)
   local type = node:type()
@@ -138,62 +148,179 @@ local function is_git_modified(symbol)
   return false
 end
 
+local function project_root()
+  if vim.fs and vim.fs.root then
+    return vim.fs.root(state.source, { ".git" }) or vim.fn.getcwd()
+  end
+  return vim.fn.fnamemodify(vim.fn.systemlist({ "git", "-C", vim.fn.expand("%:p:h"), "rev-parse", "--show-toplevel" })[1] or "", ":p")
+end
+
+local function project_files(root)
+  local files = {}
+  for _, path in ipairs(vim.fn.globpath(root, "**/*", false, true)) do
+    if vim.fn.filereadable(path) == 1 and not path:match("/%.git/") then
+      files[#files + 1] = vim.fn.fnamemodify(path, ":p")
+    end
+  end
+  table.sort(files)
+  return files
+end
+
+local function add_file_rows(lines, files)
+  local emitted = {}
+  local source_path = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(state.source), ":p")
+  for _, path in ipairs(files) do
+    local relative = path:sub(#state.root + 2)
+    local parts = vim.split(relative, "/", { plain = true })
+    local directory = ""
+    for index = 1, #parts - 1 do
+      directory = directory == "" and parts[index] or directory .. "/" .. parts[index]
+      if not emitted[directory] then
+        emitted[directory] = true
+        lines[#lines + 1] = {
+          text = string.rep("  ", index - 1) .. "▾ " .. parts[index],
+          kind = "directory",
+        }
+      end
+    end
+    local depth = #parts - 1
+    lines[#lines + 1] = {
+      text = string.rep("  ", depth) .. "├ " .. parts[#parts],
+      kind = "file",
+      path = path,
+    }
+    if path == source_path then
+      for _, symbol in ipairs(state.parsed or {}) do
+        local mark = is_git_modified(symbol) and " ●" or ""
+        lines[#lines + 1] = {
+          text = string.rep("  ", depth + 1)
+            .. (state.opts.symbol_icons[symbol.kind] or "·") .. " " .. symbol.name .. mark,
+          kind = "symbol",
+          symbol = symbol,
+        }
+      end
+    end
+  end
+end
+
 local function close()
   if state.win and vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
-  state.win, state.buf = nil, nil
+  state.win, state.buf, state.source_win = nil, nil, nil
 end
 
 local function select_symbol()
-  local item = state.symbols[vim.api.nvim_win_get_cursor(0)[1]]
+  local item = state.rows[vim.api.nvim_win_get_cursor(0)[1]]
   if not item or not state.source or not vim.api.nvim_buf_is_valid(state.source) then return end
-  close()
-  vim.api.nvim_set_current_buf(state.source)
-  vim.api.nvim_win_set_cursor(0, { item.line, 0 })
-  vim.cmd("normal! zz")
+  if item.kind == "file" then
+    if state.source_win and vim.api.nvim_win_is_valid(state.source_win) then
+      vim.api.nvim_set_current_win(state.source_win)
+      vim.cmd("edit " .. vim.fn.fnameescape(item.path))
+      state.source = vim.api.nvim_get_current_buf()
+      state.root = project_root()
+      M.refresh()
+      vim.api.nvim_set_current_win(state.win)
+    end
+    return
+  end
+  if item.kind == "symbol" then
+    local symbol = item.symbol
+    local target = state.source_win
+    close()
+    if target and vim.api.nvim_win_is_valid(target) then vim.api.nvim_set_current_win(target) end
+    vim.api.nvim_set_current_buf(state.source)
+    vim.api.nvim_win_set_cursor(0, { symbol.line, 0 })
+    vim.cmd("normal! zz")
+  end
 end
 
 local function render()
   if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then return end
   local lines = {}
-  state.symbols = {}
-  local file = vim.api.nvim_buf_get_name(state.source)
-  lines[#lines + 1] = (state.opts.symbol_icons.File or "·") .. " " .. (file == "" and "[No Name]" or vim.fn.fnamemodify(file, ":t"))
+  state.rows = {}
+  lines[#lines + 1] = (state.opts.symbol_icons.File or "·") .. " " .. vim.fn.fnamemodify(state.root, ":t")
   lines[#lines + 1] = ""
-
-  for _, symbol in ipairs(state.parsed or {}) do
-    local mark = is_git_modified(symbol) and " ●" or ""
-    local indent = string.rep("  ", symbol.depth or 0)
-    lines[#lines + 1] = indent .. (state.opts.symbol_icons[symbol.kind] or "·") .. " " .. symbol.name .. mark
-    state.symbols[#lines] = symbol
+  local entries = {}
+  add_file_rows(entries, project_files(state.root))
+  for _, entry in ipairs(entries) do
+    lines[#lines + 1] = entry.text
+    state.rows[#lines] = entry
   end
-  if #lines == 2 then lines[#lines + 1] = "  (sin símbolos detectados)" end
+  if #entries == 0 then lines[#lines + 1] = "  (no project files found)" end
 
   vim.bo[state.buf].modifiable = true
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
   vim.bo[state.buf].modifiable = false
   vim.api.nvim_buf_clear_namespace(state.buf, -1, 0, -1)
-  for row, symbol in pairs(state.symbols) do
-    if is_git_modified(symbol) then
+  for row, item in pairs(state.rows) do
+    if item.kind == "symbol" and is_git_modified(item.symbol) then
       vim.api.nvim_buf_add_highlight(state.buf, -1, "DiagnosticWarn", row - 1, 0, -1)
     end
   end
 end
 
-local function parse()
+local function lsp_symbols(items, depth, out)
+  for _, item in ipairs(items or {}) do
+    local range = item.selectionRange or item.range or (item.location and item.location.range)
+    if range and range.start then
+      local symbol = {
+        name = item.name,
+        kind = lsp_kinds[item.kind] or "Function",
+        depth = depth,
+        line = range.start.line + 1,
+        end_line = (range["end"] and range["end"].line or range.start.line) + 1,
+      }
+      out[#out + 1] = symbol
+      lsp_symbols(item.children, depth + 1, out)
+    end
+  end
+end
+
+local function parse_with_treesitter()
   state.parsed = {}
   local ok, parser = pcall(vim.treesitter.get_parser, state.source)
   if ok and parser then
     local tree = parser:parse()[1]
     collect_symbols(tree:root(), 0, state.parsed)
-  else
+  end
+  if #state.parsed == 0 then
     state.parsed = fallback_symbols()
   end
   state.git_lines = git_ranges()
   render()
 end
 
+local function parse()
+  state.root = project_root()
+  state.request_id = state.request_id + 1
+  local request_id = state.request_id
+  local clients = vim.lsp.get_clients({
+    bufnr = state.source,
+    method = "textDocument/documentSymbol",
+  })
+  if #clients == 0 then
+    parse_with_treesitter()
+    return
+  end
+
+  clients[1].request("textDocument/documentSymbol", {
+    textDocument = { uri = vim.uri_from_bufnr(state.source) },
+  }, function(err, result)
+    if request_id ~= state.request_id then return end
+    if err or not result then return parse_with_treesitter() end
+    vim.schedule(function()
+      if request_id ~= state.request_id or not state.win or not vim.api.nvim_win_is_valid(state.win) then return end
+      state.parsed = {}
+      lsp_symbols(result, 0, state.parsed)
+      state.git_lines = git_ranges()
+      render()
+    end)
+  end, state.source)
+end
+
 function M.open()
   state.source = vim.api.nvim_get_current_buf()
+  state.source_win = vim.api.nvim_get_current_win()
+  state.root = project_root()
   if state.win and vim.api.nvim_win_is_valid(state.win) then
     parse()
     return

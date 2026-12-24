@@ -1,8 +1,8 @@
 # file-tree-aerial.nvim
 
-A lightweight Neovim side panel for browsing functions, methods, classes,
-interfaces, structs, and enums in the current file, with direct navigation and
-Git change markers.
+A lightweight Neovim side panel that combines a project file tree with
+functions, methods, classes, interfaces, structs, and enums from the current
+file, with direct navigation and Git change markers.
 
 ## Installation
 
@@ -17,16 +17,21 @@ With lazy.nvim:
 }
 ```
 
-The plugin has no external dependencies. It uses Treesitter when a parser is
-available and falls back to a simple detector for `class`, `function`, and
-`def` declarations.
+The plugin has no external dependencies. It uses the attached LSP's
+`textDocument/documentSymbol` response first, then Treesitter, and finally
+falls back to a simple detector for `class`, `function`, and `def` declarations.
 
 ## Usage
 
 - `:FileTreeAerial` — toggle the panel.
 - `:FileTreeAerialRefresh` — re-analyze the current file.
+- `<CR>` on a file — open it.
 - `<CR>` on a symbol — jump to its declaration.
 - `q` — close the panel.
+
+The panel lists files below the Git project root (or the current working
+directory when the project is not a Git repository). Symbols for the active
+file are shown beneath that file.
 
 Symbols containing lines changed in the current commit are marked with `●` and
 the `DiagnosticWarn` highlight. The comparison is `HEAD^..HEAD`; no markers
