@@ -8,6 +8,7 @@ local state = {
   symbols = {},
   rows = {},
   root = nil,
+  expanded = {},
   git_lines = {},
   opts = {},
   request_id = 0,
@@ -155,41 +156,33 @@ local function project_root()
   return vim.fn.fnamemodify(vim.fn.systemlist({ "git", "-C", vim.fn.expand("%:p:h"), "rev-parse", "--show-toplevel" })[1] or "", ":p")
 end
 
-local function project_files(root)
-  local files = {}
-  for _, path in ipairs(vim.fn.globpath(root, "**/*", false, true)) do
-    if vim.fn.filereadable(path) == 1 and not path:match("/%.git/") then
-      files[#files + 1] = vim.fn.fnamemodify(path, ":p")
+local function add_tree_rows(lines, directory, depth)
+  local source_path = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(state.source), ":p")
+  local entries = {}
+  for name, type in vim.fs.dir(directory) do
+    if name ~= ".git" then
+      entries[#entries + 1] = {
+        name = name,
+        type = type,
+        path = vim.fs.joinpath(directory, name),
+      }
     end
   end
-  table.sort(files)
-  return files
-end
+  table.sort(entries, function(a, b)
+    if a.type ~= b.type then return a.type == "directory" end
+    return a.name:lower() < b.name:lower()
+  end)
 
-local function add_file_rows(lines, files)
-  local emitted = {}
-  local source_path = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(state.source), ":p")
-  for _, path in ipairs(files) do
-    local relative = path:sub(#state.root + 2)
-    local parts = vim.split(relative, "/", { plain = true })
-    local directory = ""
-    for index = 1, #parts - 1 do
-      directory = directory == "" and parts[index] or directory .. "/" .. parts[index]
-      if not emitted[directory] then
-        emitted[directory] = true
-        lines[#lines + 1] = {
-          text = string.rep("  ", index - 1) .. "▾ " .. parts[index],
-          kind = "directory",
-        }
-      end
-    end
-    local depth = #parts - 1
+  for _, entry in ipairs(entries) do
+    local is_directory = entry.type == "directory"
     lines[#lines + 1] = {
-      text = string.rep("  ", depth) .. "├ " .. parts[#parts],
-      kind = "file",
-      path = path,
+      text = string.rep("  ", depth) .. (is_directory and (state.expanded[entry.path] and "▾ " or "▸ ") or "├ ") .. entry.name,
+      kind = is_directory and "directory" or "file",
+      path = entry.path,
     }
-    if path == source_path then
+    if is_directory and state.expanded[entry.path] then
+      add_tree_rows(lines, entry.path, depth + 1)
+    elseif not is_directory and entry.path == source_path then
       for _, symbol in ipairs(state.parsed or {}) do
         local mark = is_git_modified(symbol) and " ●" or ""
         lines[#lines + 1] = {
@@ -203,6 +196,41 @@ local function add_file_rows(lines, files)
   end
 end
 
+local function expand_source_path()
+  local directory = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(state.source), ":p:h")
+  while directory and directory ~= "" and directory:sub(1, #state.root) == state.root do
+    state.expanded[directory] = true
+    if directory == state.root then break end
+    directory = vim.fn.fnamemodify(directory, ":h")
+  end
+end
+
+local function render()
+  if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then return end
+  local lines = {}
+  state.rows = {}
+  lines[#lines + 1] = (state.opts.symbol_icons.File or "·") .. " " .. vim.fn.fnamemodify(state.root, ":t")
+  lines[#lines + 1] = ""
+  add_tree_rows(lines, state.root, 0)
+  if #lines == 2 then lines[#lines + 1] = "  (no project files found)" end
+  for row, entry in ipairs(lines) do
+    if type(entry) == "table" then
+      state.rows[row] = entry
+      lines[row] = entry.text
+    end
+  end
+
+  vim.bo[state.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
+  vim.bo[state.buf].modifiable = false
+  vim.api.nvim_buf_clear_namespace(state.buf, -1, 0, -1)
+  for row, item in pairs(state.rows) do
+    if item.kind == "symbol" and is_git_modified(item.symbol) then
+      vim.api.nvim_buf_add_highlight(state.buf, -1, "DiagnosticWarn", row - 1, 0, -1)
+    end
+  end
+end
+
 local function close()
   if state.win and vim.api.nvim_win_is_valid(state.win) then vim.api.nvim_win_close(state.win, true) end
   state.win, state.buf, state.source_win = nil, nil, nil
@@ -211,12 +239,19 @@ end
 local function select_symbol()
   local item = state.rows[vim.api.nvim_win_get_cursor(0)[1]]
   if not item or not state.source or not vim.api.nvim_buf_is_valid(state.source) then return end
+  if item.kind == "directory" then
+    state.expanded[item.path] = not state.expanded[item.path]
+    render()
+    return
+  end
   if item.kind == "file" then
     if state.source_win and vim.api.nvim_win_is_valid(state.source_win) then
       vim.api.nvim_set_current_win(state.source_win)
       vim.cmd("edit " .. vim.fn.fnameescape(item.path))
       state.source = vim.api.nvim_get_current_buf()
       state.root = project_root()
+      state.expanded[state.root] = true
+      expand_source_path()
       M.refresh()
       vim.api.nvim_set_current_win(state.win)
     end
@@ -233,28 +268,11 @@ local function select_symbol()
   end
 end
 
-local function render()
-  if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then return end
-  local lines = {}
-  state.rows = {}
-  lines[#lines + 1] = (state.opts.symbol_icons.File or "·") .. " " .. vim.fn.fnamemodify(state.root, ":t")
-  lines[#lines + 1] = ""
-  local entries = {}
-  add_file_rows(entries, project_files(state.root))
-  for _, entry in ipairs(entries) do
-    lines[#lines + 1] = entry.text
-    state.rows[#lines] = entry
-  end
-  if #entries == 0 then lines[#lines + 1] = "  (no project files found)" end
-
-  vim.bo[state.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
-  vim.bo[state.buf].modifiable = false
-  vim.api.nvim_buf_clear_namespace(state.buf, -1, 0, -1)
-  for row, item in pairs(state.rows) do
-    if item.kind == "symbol" and is_git_modified(item.symbol) then
-      vim.api.nvim_buf_add_highlight(state.buf, -1, "DiagnosticWarn", row - 1, 0, -1)
-    end
+local function collapse_parent()
+  local item = state.rows[vim.api.nvim_win_get_cursor(0)[1]]
+  if item and item.kind == "directory" and state.expanded[item.path] then
+    state.expanded[item.path] = false
+    render()
   end
 end
 
@@ -321,6 +339,8 @@ function M.open()
   state.source = vim.api.nvim_get_current_buf()
   state.source_win = vim.api.nvim_get_current_win()
   state.root = project_root()
+  state.expanded[state.root] = true
+  expand_source_path()
   if state.win and vim.api.nvim_win_is_valid(state.win) then
     parse()
     return
@@ -337,6 +357,8 @@ function M.open()
   vim.wo[state.win].relativenumber = false
   vim.wo[state.win].cursorline = true
   vim.api.nvim_buf_set_keymap(state.buf, "n", "<CR>", "", { callback = select_symbol, noremap = true, silent = true })
+  vim.api.nvim_buf_set_keymap(state.buf, "n", "<Space>", "", { callback = select_symbol, noremap = true, silent = true })
+  vim.api.nvim_buf_set_keymap(state.buf, "n", "h", "", { callback = collapse_parent, noremap = true, silent = true })
   vim.api.nvim_buf_set_keymap(state.buf, "n", "q", "", { callback = close, noremap = true, silent = true })
   parse()
 end
