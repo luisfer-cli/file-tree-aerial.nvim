@@ -230,8 +230,18 @@ function M.setup(opts)
     "BufWritePost", "FileChangedShellPost", "FocusGained",
   }, {
     group = group,
-    callback = function()
+    callback = function(ev)
+      -- Do not inspect transient buffers created by pickers, terminals, or other plugins.
+      if not state.source or ev.buf ~= state.source then return end
       if state.win and vim.api.nvim_win_is_valid(state.win) then parse() end
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function(ev)
+      if state.win and tonumber(ev.match) == state.win then
+        state.win, state.buf = nil, nil
+      end
     end,
   })
   if state.opts.auto_open then
